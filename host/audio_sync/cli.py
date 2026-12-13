@@ -26,6 +26,8 @@ from .ha import HomeAssistant, Silencer
 
 def _print_result(res: analysis.OffsetResult) -> None:
     print(f"chirps: target part {res.target_count}, reference part {res.reference_count}")
+    if res.target_snr is not None:
+        print(f"SNR: target {res.target_snr:.1f}, reference {res.reference_snr:.1f}")
     print(f"scatter: target {res.target_spread_ms:.2f} ms, reference {res.reference_spread_ms:.2f} ms")
     direction = "later" if res.offset_ms > 0 else "earlier"
     print(f"offset: target plays {abs(res.offset_ms):.1f} ms {direction} than the reference "
@@ -44,10 +46,15 @@ def cmd_chirp(args) -> int:
 
 def cmd_analyze(args) -> int:
     x, fs = analysis.read_wav(args.recording)
-    arrivals = analysis.detect_arrivals(x, fs, args.period)
+    if args.split is not None:
+        res = analysis.estimate_offset_split(x, fs, args.period, args.split, settle=args.settle)
+        arrivals = res.arrivals
+    else:
+        arrivals = analysis.detect_arrivals(x, fs, args.period)
+        res = analysis.estimate_offset(arrivals, args.period)
     if args.verbose:
         print("arrivals (s):", " ".join(f"{t:.4f}" for t in arrivals))
-    _print_result(analysis.estimate_offset(arrivals, args.period))
+    _print_result(res)
     return 0
 
 
@@ -95,6 +102,12 @@ def cmd_measure(args) -> int:
 
     signal = analysis.make_test_signal(period=args.period, count=args.count)
     train_s = len(signal) / analysis.SAMPLE_RATE
+    if args.settle >= train_s - 4 * args.period:
+        print(f"--settle {args.settle} s leaves too little of the {train_s:.1f} s train: "
+              "raise --count", file=sys.stderr)
+        return 2
+    # Recording covers the train plus start latency; MA may start a few seconds late
+    record_ms = args.record_ms or int((train_s + 5.0) * 1000)
     serve_host = args.serve_host or _local_ip_towards(ha_url)
     srv = _serve_bytes(analysis.to_wav_bytes(signal), args.serve_port)
     chirp_url = f"http://{serve_host}:{args.serve_port}/chirp-{int(time.time())}.wav"
@@ -108,13 +121,14 @@ def cmd_measure(args) -> int:
         joined = True
         time.sleep(1.0)
 
-    ref_sil, tgt_sil = Silencer(ha, ref), Silencer(ha, tgt)
+    ref_sil = Silencer(ha, ref, prefer_mute=args.mute)
+    tgt_sil = Silencer(ha, tgt, prefer_mute=args.mute)
     result: dict = {}
 
     def record():
         try:
-            url = f"{args.device.rstrip('/')}/record?ms={args.record_ms}"
-            with urllib.request.urlopen(url, timeout=args.record_ms / 1000 + 30) as resp:
+            url = f"{args.device.rstrip('/')}/record?ms={record_ms}"
+            with urllib.request.urlopen(url, timeout=record_ms / 1000 + 30) as resp:
                 result["wav"] = resp.read()
         except Exception as exc:  # reported after the run
             result["error"] = exc
@@ -124,6 +138,7 @@ def cmd_measure(args) -> int:
         ref_sil.set(True)
         tgt_sil.set(False)
         rec = threading.Thread(target=record)
+        t_rec = time.monotonic()
         rec.start()
         time.sleep(0.3)
         print(f"playing on {ref} (+ {tgt})")
@@ -131,11 +146,14 @@ def cmd_measure(args) -> int:
                 media_content_id=chirp_url, media_content_type="music")
         if not _wait_for_state(ha, ref, "playing", 15):
             print(f"WARNING: {ref} did not report 'playing' within 15 s", file=sys.stderr)
-        time.sleep(train_s / 2)
+        # Switch halfway through the part of the train left after settling
+        time.sleep(args.settle + (train_s - args.settle) / 2)
         # Part 2: only the reference is audible (silence target first: a gap is harmless)
         print("switching to the reference")
+        t_a = time.monotonic()
         tgt_sil.set(True)
         ref_sil.set(False)
+        split = (t_a + time.monotonic()) / 2 - t_rec
         rec.join()
     finally:
         try:
@@ -153,14 +171,15 @@ def cmd_measure(args) -> int:
     if args.save:
         with open(args.save, "wb") as f:
             f.write(result["wav"])
-        print(f"saved recording to {args.save}")
+        print(f"saved recording to {args.save} "
+              f"(re-analyse with: analyze --split {split:.2f} --settle {args.settle:g})")
     x, fs = analysis.read_wav(result["wav"])
-    expected = int(fs * args.record_ms / 1000)
+    expected = int(fs * record_ms / 1000)
     if len(x) != expected:
         print(f"recording incomplete: {len(x)} of {expected} samples", file=sys.stderr)
         return 1
-    arrivals = analysis.detect_arrivals(x, fs, args.period)
-    _print_result(analysis.estimate_offset(arrivals, args.period))
+    print(f"switch at {split:.2f} s into the recording")
+    _print_result(analysis.estimate_offset_split(x, fs, args.period, split, settle=args.settle))
     return 0
 
 
@@ -192,10 +211,17 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--serve-host", help="address Music Assistant uses to fetch the test signal "
                                         "(default: this host's IP towards HA)")
     m.add_argument("--serve-port", type=int, default=8765)
-    m.add_argument("--count", type=int, default=14, help="number of chirps (default 14)")
-    m.add_argument("--record-ms", type=int, default=20000)
+    m.add_argument("--count", type=int, default=30, help="number of chirps (default 30)")
+    m.add_argument("--settle", type=float, default=10.0,
+                   help="seconds after the recording starts that are not analysed, so that "
+                        "players settle their timing first (default 10)")
+    m.add_argument("--record-ms", type=int,
+                   help="recording length (default: chirp train + 5 s)")
     m.add_argument("--no-join", action="store_true", help="players are already grouped")
     m.add_argument("--save", help="also save the recording to this WAV file")
+    m.add_argument("--mute", action="store_true",
+                   help="silence players by muting instead of volume 0 (Music Assistant "
+                        "restarts the stream on mute changes, which spoils the measurement)")
     m.set_defaults(func=cmd_measure)
 
     lv = sub.add_parser("level", help="show the microphone level")
@@ -205,6 +231,11 @@ def main(argv: list[str] | None = None) -> int:
 
     a = sub.add_parser("analyze", help="analyse a saved recording (target part first)")
     a.add_argument("recording")
+    a.add_argument("--split", type=float,
+                   help="switch time in s from the start of the recording (as printed by "
+                        "measure); without it the switch is guessed from the arrivals")
+    a.add_argument("--settle", type=float, default=0.0,
+                   help="with --split: ignore the first seconds of the recording")
     a.add_argument("-v", "--verbose", action="store_true")
     a.set_defaults(func=cmd_analyze)
 

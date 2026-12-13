@@ -105,6 +105,9 @@ def detect_arrivals(recording: np.ndarray, fs: int, period: float,
     return np.asarray(onsets, dtype=np.float64) / fs
 
 
+MIN_SNR = 8.0
+
+
 @dataclass
 class OffsetResult:
     offset_ms: float          # target minus reference; > 0: target plays later
@@ -113,9 +116,15 @@ class OffsetResult:
     target_count: int
     reference_count: int
     arrivals: np.ndarray
+    target_snr: float | None = None     # folded peak over noise (split analysis only)
+    reference_snr: float | None = None
 
     def warnings(self) -> list[str]:
         out = []
+        for name, snr in (("target", self.target_snr), ("reference", self.reference_snr)):
+            if snr is not None and snr < MIN_SNR:
+                out.append(f"{name} barely audible (SNR {snr:.1f} < {MIN_SNR:g}): "
+                           "raise its volume or move the microphone closer")
         if min(self.target_count, self.reference_count) < 3:
             out.append("fewer than 3 chirps in one part: did the mute switch happen during playback?")
         if max(self.target_spread_ms, self.reference_spread_ms) > 1.0:
@@ -159,4 +168,94 @@ def estimate_offset(arrivals: np.ndarray, period: float) -> OffsetResult:
         target_count=len(tgt),
         reference_count=len(ref),
         arrivals=arrivals,
+    )
+
+
+@dataclass
+class PartResult:
+    phase: float            # onset phase (s, modulo period) of the folded chirp response
+    snr: float              # folded peak height over robust noise level
+    arrivals: np.ndarray    # onset times (s) of the individual chirps that were found
+    spread_ms: float        # median absolute deviation of the individual onset phases
+
+
+def _moving_median_circular(x: np.ndarray, width: int) -> np.ndarray:
+    from numpy.lib.stride_tricks import sliding_window_view
+    padded = np.concatenate([x[-(width // 2):], x, x[:width - width // 2 - 1]])
+    return np.median(sliding_window_view(padded, width), axis=1)
+
+
+def _onset(env: np.ndarray, peak: int, window: int, circular: bool) -> int:
+    """First crossing of half the peak height within `window` samples before `peak`."""
+    idx = np.arange(peak - window, peak + 1)
+    if circular:
+        idx %= len(env)
+    else:
+        idx = idx[idx >= 0]
+    below = np.flatnonzero(env[idx] < 0.5 * env[peak])
+    return int(idx[below[-1] + 1] if len(below) else idx[0])
+
+
+def analyze_part(env: np.ndarray, fs: int, period: float, t0: float, t1: float,
+                 onset_window: float = 0.03) -> PartResult:
+    """Folds the matched-filter envelope of [t0, t1) modulo `period` and averages it.
+
+    Averaging over all periods adds the chirps coherently, while interference
+    such as the recorder's supply clicks lands at random phases. Clicks also
+    correlate into broad humps, which a 10 ms moving median removes, whereas a
+    chirp compresses to a sharp peak.
+    """
+    n = int(round(period * fs))
+    # Start on a whole period so that the folded phase is relative to the recording start
+    t0 = np.ceil(t0 / period - 1e-9) * period
+    seg = env[int(round(t0 * fs)):int(t1 * fs)]
+    k = len(seg) // n
+    if k < 2:
+        raise ValueError(f"part {t0:.1f}-{t1:.1f} s is shorter than two periods")
+    rows = seg[:k * n].reshape(k, n)
+    folded = rows.mean(axis=0)
+    hp = folded - _moving_median_circular(folded, int(0.01 * fs))
+    peak = int(np.argmax(hp))
+    noise = float(np.median(np.abs(hp)) * 1.4826) or 1e-12
+    w = int(onset_window * fs)
+    phase = _onset(np.maximum(hp, 0), peak, w, circular=True) / fs
+
+    # Individual chirps near the folded peak, for the scatter estimate
+    search = int(0.005 * fs)
+    arrivals = []
+    for r in range(k):
+        idx = (np.arange(peak - search, peak + search + 1)) % n
+        i = idx[np.argmax(rows[r, idx])]
+        if rows[r, i] > 3 * np.median(rows[r]):
+            row_env = rows[r]
+            arrivals.append(t0 + (r * n + _onset(row_env, int(i), w, circular=True)) / fs)
+    arrivals = np.asarray(arrivals)
+    spread = (float(np.median(np.abs(_wrap(arrivals % period - phase, period)))) * 1000
+              if len(arrivals) else float("nan"))
+    return PartResult(phase=phase, snr=float(hp[peak] / noise), arrivals=arrivals, spread_ms=spread)
+
+
+def estimate_offset_split(recording: np.ndarray, fs: int, period: float, split: float,
+                          guard: float = 1.0, settle: float = 0.0) -> OffsetResult:
+    """Offset when the time of the switch from target to reference is known.
+
+    `split` is the switch time in seconds from the start of the recording;
+    `guard` seconds on each side are ignored because the switch takes effect
+    with an unknown latency. The first `settle` seconds are ignored as well:
+    some players (e.g. a Sendspin Bluetooth bridge) shift their timing once
+    shortly after playback starts.
+    """
+    env = matched_envelope(recording - np.mean(recording), make_chirp(fs))
+    end = len(recording) / fs
+    tgt = analyze_part(env, fs, period, settle, split - guard)
+    ref = analyze_part(env, fs, period, split + guard, end)
+    return OffsetResult(
+        offset_ms=float(_wrap(tgt.phase - ref.phase, period)) * 1000,
+        target_spread_ms=tgt.spread_ms,
+        reference_spread_ms=ref.spread_ms,
+        target_count=len(tgt.arrivals),
+        reference_count=len(ref.arrivals),
+        arrivals=np.concatenate([tgt.arrivals, ref.arrivals]),
+        target_snr=tgt.snr,
+        reference_snr=ref.snr,
     )

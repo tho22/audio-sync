@@ -10,15 +10,26 @@ player and computes the target's offset from the recording.
 ## How it works
 
 1. The target joins the reference's sync group (`media_player.join`).
-2. The recorder starts a 20 s recording (`GET /record`).
-3. The reference plays a train of 14 chirps (50 ms log sweep 0.5–8 kHz, one
-   per second). For the first half only the target is audible (the reference
-   is muted), for the second half only the reference.
-4. A matched filter finds each chirp's arrival. Since the chirps are exactly
-   one period apart and the recording is one continuous clock, the arrival
-   phase (time modulo period) of both parts differs by exactly the offset,
-   independent of when playback actually started.
-5. Mutes, volumes and the group are restored.
+2. The recorder starts a recording (`GET /record`, chirp train + 5 s).
+3. The reference plays a train of 30 chirps (50 ms log sweep 0.5–8 kHz, one
+   per second). At first only the target is audible (the reference is at
+   volume 0); halfway through the part after the settle time (default 10 s)
+   the target goes to volume 0 and the reference back to its volume.
+4. A matched filter correlates the recording with the chirp. For each part
+   the envelope is folded modulo the period and averaged, so the chirps add
+   up while interference averages out. Since the recording is one continuous
+   clock, the arrival phase of both parts differs by exactly the offset,
+   independent of when playback actually started. The first `--settle`
+   seconds are skipped because some players shift their timing once after
+   the start (a Sendspin Bluetooth bridge jumped by ~41 ms after a few
+   seconds).
+5. Volumes and the group are restored.
+
+Volume is used instead of mute because Music Assistant restarts the group
+stream when a member is muted or unmuted, which would shift the phase in the
+middle of the measurement (`--mute` forces mute anyway). The tool warns when
+a part's SNR is below 8: raise that player's volume or move the recorder
+closer.
 
 Result: `target - reference` in ms; positive means the target plays later.
 Offsets are unambiguous within ±period/2 (default period 1 s → ±500 ms,
@@ -107,11 +118,11 @@ export HA_TOKEN=...            # long-lived access token
 
 Music Assistant fetches the test signal from a small HTTP server of the tool
 (port 8765). The default address is this host's IP towards Home Assistant; set
-`--serve-host` if MA cannot reach it there. Players that cannot mute are
-silenced via `volume_set 0`.
+`--serve-host` if MA cannot reach it there.
 
-Other commands: `audio-sync level --device ...`, `audio-sync analyze run.wav`,
-`audio-sync chirp test.wav`.
+Other commands: `audio-sync level --device ...`,
+`audio-sync analyze run.wav --split <s> --settle <s>` (values as printed by
+`measure --save`), `audio-sync chirp test.wav`.
 
 Apply the result as the target's sync delay correction in the Music Assistant
 player settings, then measure again to confirm.
@@ -119,5 +130,11 @@ player settings, then measure again to confirm.
 ## Status
 
 Analysis is tested against synthetic recordings (offsets −120…+410 ms, echoes,
-noise). Firmware builds for esp32 and esp32s3; not yet tested on hardware. The Home Assistant / Music
-Assistant flow is not yet tested against real players.
+noise, supply clicks). Firmware runs on an ESP32-D0WD DevKit with an INMP441.
+First real measurement: a Sendspin Bluetooth speaker against a Music Assistant
+player on an AV receiver, both parts with a scatter of about 0.2 ms.
+
+Known issue: the breadboard recorder picks up short clicks (~0.4 ms, about
+−37 dBFS) at irregular intervals, probably WiFi transmit current on the
+supply. The folded analysis tolerates them; 100 nF + 10 µF at the INMP441 and
+short wires should reduce them.

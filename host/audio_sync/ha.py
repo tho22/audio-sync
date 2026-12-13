@@ -33,17 +33,24 @@ class HomeAssistant:
 
 
 class Silencer:
-    """Silences a media player via mute, or via volume 0 if it cannot mute,
-    and restores its original state afterwards."""
+    """Silences a media player and restores its original state afterwards.
 
-    def __init__(self, ha: HomeAssistant, entity_id: str):
+    Volume 0 is the default: Music Assistant restarts the group stream when a
+    member is muted or unmuted, which shifts the playback phase in the middle
+    of a measurement, while a volume change does not. Mute is used only if
+    `prefer_mute` is set or the player cannot set its volume.
+    """
+
+    def __init__(self, ha: HomeAssistant, entity_id: str, prefer_mute: bool = False):
         self.ha = ha
         self.entity_id = entity_id
         st = ha.state(entity_id)
         attrs = st.get("attributes", {})
         features = attrs.get("supported_features", 0)
-        self.use_mute = bool(features & FEATURE_VOLUME_MUTE)
-        if not self.use_mute and not features & FEATURE_VOLUME_SET:
+        can_mute = bool(features & FEATURE_VOLUME_MUTE)
+        can_volume = bool(features & FEATURE_VOLUME_SET)
+        self.use_mute = can_mute and (prefer_mute or not can_volume)
+        if not can_mute and not can_volume:
             raise RuntimeError(f"{entity_id} supports neither mute nor volume_set")
         self.was_muted = bool(attrs.get("is_volume_muted", False))
         self.volume = attrs.get("volume_level")
