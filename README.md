@@ -41,6 +41,8 @@ INMP441 module, tactile button; optional LiPo + TP4056 charger.
 
 Schematic: `hardware/audio-sync.kicad_sch` (KiCad 7 format, opens in 7, 8 and 9; project symbols in
 `hardware/audio-sync.kicad_sym`), PDF export in `hardware/audio-sync.pdf`.
+Breadboard layout: `hardware/breadboard.svg` (open in a browser). The SKQG button
+from the parts bin is SMD; on a breadboard use a 6x6 mm THT tactile switch.
 
 Button: GPIO7 to GND (internal pull-up). Pins are configurable in
 `idf.py menuconfig` → *Audio Sync Recorder*.
