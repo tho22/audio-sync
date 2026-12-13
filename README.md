@@ -13,7 +13,7 @@ player and computes the target's offset from the recording.
 2. The recorder starts a recording (`GET /record`, chirp train + 5 s).
 3. The reference plays a train of 30 chirps (50 ms log sweep 0.5–8 kHz, one
    per second). At first only the target is audible (the reference is at
-   volume 0); halfway through the part after the settle time (default 10 s)
+   volume 0); halfway through the part after the settle time (default 12 s)
    the target goes to volume 0 and the reference back to its volume.
 4. A matched filter correlates the recording with the chirp. For each part
    the envelope is folded modulo the period and averaged, so the chirps add
@@ -21,8 +21,8 @@ player and computes the target's offset from the recording.
    clock, the arrival phase of both parts differs by exactly the offset,
    independent of when playback actually started. The first `--settle`
    seconds are skipped because some players shift their timing once after
-   the start (a Sendspin Bluetooth bridge jumped by ~41 ms after a few
-   seconds).
+   the start (a Sendspin Bluetooth bridge jumped by ~41 ms between 7.5 and
+   11 s into the recording, in 3 of 4 runs).
 5. Volumes and the group are restored.
 
 Volume is used instead of mute because Music Assistant restarts the group

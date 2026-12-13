@@ -212,9 +212,9 @@ def main(argv: list[str] | None = None) -> int:
                                         "(default: this host's IP towards HA)")
     m.add_argument("--serve-port", type=int, default=8765)
     m.add_argument("--count", type=int, default=30, help="number of chirps (default 30)")
-    m.add_argument("--settle", type=float, default=10.0,
+    m.add_argument("--settle", type=float, default=12.0,
                    help="seconds after the recording starts that are not analysed, so that "
-                        "players settle their timing first (default 10)")
+                        "players settle their timing first (default 12)")
     m.add_argument("--record-ms", type=int,
                    help="recording length (default: chirp train + 5 s)")
     m.add_argument("--no-join", action="store_true", help="players are already grouped")
