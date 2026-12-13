@@ -39,7 +39,7 @@ INMP441 module, tactile button; optional LiPo + TP4056 charger.
 | WS      | GPIO5    |
 | SD      | GPIO6    |
 
-Schematic: `hardware/audio-sync.kicad_sch` (KiCad 9, project symbols in
+Schematic: `hardware/audio-sync.kicad_sch` (KiCad 7 format, opens in 7, 8 and 9; project symbols in
 `hardware/audio-sync.kicad_sym`), PDF export in `hardware/audio-sync.pdf`.
 
 Button: GPIO7 to GND (internal pull-up). Pins are configurable in
