@@ -1,10 +1,14 @@
 /*
- * Audio sync recorder: an ESP32-S3 with an INMP441 at the listening position.
+ * Audio sync recorder: an ESP32 with an INMP441 at the listening position.
  *
  * HTTP API (port 80):
  *   GET /status            JSON with device info
- *   GET /record?ms=N       records N ms, answers with a WAV (32-bit mono, 48 kHz)
- *   GET /last.wav          the last button-triggered recording
+ *   GET /record?ms=N       records N ms and streams it as a WAV (16-bit mono, 48 kHz)
+ *   GET /level?ms=N        JSON with the microphone peak/RMS level (default 1000 ms)
+ *
+ * The recording is streamed while it is made (chunked transfer), so no PSRAM
+ * is needed. If a sample is lost the stream is cut off without its final
+ * chunk, and the client sees an incomplete response instead of a WAV with a gap.
  *
  * The host tool (host/) starts a recording, plays a chirp train on the
  * Music Assistant players and computes their offset from the WAV.
@@ -13,9 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/semphr.h"
-#include "driver/gpio.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -25,11 +26,6 @@
 #include "recorder.h"
 
 static const char *TAG = "audio_sync";
-
-/* Last button-triggered recording, guarded by s_last_lock */
-static SemaphoreHandle_t s_last_lock;
-static uint8_t *s_last_wav;
-static size_t s_last_len;
 
 /* ---------- WiFi ---------- */
 
@@ -65,54 +61,72 @@ static void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
-    /* Power save adds latency and throttles the WAV download */
+    /* Power save adds latency spikes that could overrun the stream */
     esp_wifi_set_ps(WIFI_PS_NONE);
     ESP_LOGI(TAG, "connecting to \"%s\"", CONFIG_AUDIO_SYNC_WIFI_SSID);
 }
 
 /* ---------- HTTP ---------- */
 
-static esp_err_t send_wav(httpd_req_t *req, const uint8_t *wav, size_t len)
+static uint32_t query_ms(httpd_req_t *req, uint32_t fallback)
 {
-    httpd_resp_set_type(req, "audio/wav");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, (const char *)wav, len);
+    char query[64], value[16];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "ms", value, sizeof(value)) == ESP_OK) {
+        return strtoul(value, NULL, 10);
+    }
+    return fallback;
 }
 
 static esp_err_t status_handler(httpd_req_t *req)
 {
-    size_t last_len = 0;
-    xSemaphoreTake(s_last_lock, portMAX_DELAY);
-    if (s_last_wav) {
-        last_len = s_last_len;
-    }
-    xSemaphoreGive(s_last_lock);
-
     char body[256];
     snprintf(body, sizeof(body),
              "{\"hostname\":\"%s\",\"sample_rate\":%d,\"bits\":%d,\"max_record_ms\":%d,"
-             "\"last_recording_bytes\":%u}",
+             "\"clip_dbfs\":%.1f,\"free_heap\":%u}",
              CONFIG_AUDIO_SYNC_HOSTNAME, RECORDER_SAMPLE_RATE, RECORDER_BYTES_PER_SAMPLE * 8,
-             CONFIG_AUDIO_SYNC_MAX_RECORD_MS, (unsigned)last_len);
+             CONFIG_AUDIO_SYNC_MAX_RECORD_MS, recorder_clip_dbfs(), (unsigned)esp_get_free_heap_size());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, body);
 }
 
+static esp_err_t send_chunk(void *ctx, const uint8_t *data, size_t len)
+{
+    return httpd_resp_send_chunk(ctx, (const char *)data, len);
+}
+
 static esp_err_t record_handler(httpd_req_t *req)
 {
-    uint32_t ms = 10000;
-    char query[64], value[16];
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-        httpd_query_key_value(query, "ms", value, sizeof(value)) == ESP_OK) {
-        ms = strtoul(value, NULL, 10);
-    }
+    uint32_t ms = query_ms(req, 10000);
     if (ms < 100 || ms > CONFIG_AUDIO_SYNC_MAX_RECORD_MS) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ms out of range");
     }
+    httpd_resp_set_type(req, "audio/wav");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 
-    uint8_t *wav;
-    size_t len;
-    esp_err_t err = recorder_record_wav(ms, &wav, &len);
+    esp_err_t err = recorder_stream_wav(ms, send_chunk, req);
+    if (err == ESP_ERR_INVALID_STATE) {   /* busy: nothing has been sent yet */
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "recording in progress");
+    }
+    if (err == ESP_OK) {
+        return httpd_resp_send_chunk(req, NULL, 0);
+    }
+    ESP_LOGW(TAG, "recording aborted: %s", esp_err_to_name(err));
+    /* Headers may already be out: returning an error closes the socket without
+     * the final chunk, so the client notices the incomplete stream. */
+    return ESP_FAIL;
+}
+
+static esp_err_t level_handler(httpd_req_t *req)
+{
+    uint32_t ms = query_ms(req, 1000);
+    if (ms < 50 || ms > 10000) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ms out of range");
+    }
+    float peak, rms;
+    esp_err_t err = recorder_measure_level(ms, &peak, &rms);
     if (err == ESP_ERR_INVALID_STATE) {
         httpd_resp_set_status(req, "409 Conflict");
         return httpd_resp_sendstr(req, "recording in progress");
@@ -120,30 +134,19 @@ static esp_err_t record_handler(httpd_req_t *req)
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
     }
-    err = send_wav(req, wav, len);
-    free(wav);
-    return err;
-}
-
-static esp_err_t last_handler(httpd_req_t *req)
-{
-    xSemaphoreTake(s_last_lock, portMAX_DELAY);
-    esp_err_t err;
-    if (s_last_wav) {
-        err = send_wav(req, s_last_wav, s_last_len);
-    } else {
-        err = httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no button recording yet");
-    }
-    xSemaphoreGive(s_last_lock);
-    return err;
+    char body[128];
+    snprintf(body, sizeof(body), "{\"peak_dbfs\":%.1f,\"rms_dbfs\":%.1f,\"clip_dbfs\":%.1f}",
+             peak, rms, recorder_clip_dbfs());
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, body);
 }
 
 static void http_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.stack_size = 8192;
-    cfg.send_wait_timeout = 30;
-    cfg.recv_wait_timeout = 30;
+    cfg.stack_size = 6144;
+    cfg.send_wait_timeout = 10;
+    cfg.recv_wait_timeout = 10;
     cfg.lru_purge_enable = true;
 
     httpd_handle_t server;
@@ -151,51 +154,10 @@ static void http_start(void)
     const httpd_uri_t uris[] = {
         {.uri = "/status", .method = HTTP_GET, .handler = status_handler},
         {.uri = "/record", .method = HTTP_GET, .handler = record_handler},
-        {.uri = "/last.wav", .method = HTTP_GET, .handler = last_handler},
+        {.uri = "/level", .method = HTTP_GET, .handler = level_handler},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(server, &uris[i]);
-    }
-}
-
-/* ---------- Button ---------- */
-
-static void button_task(void *arg)
-{
-    const gpio_num_t pin = CONFIG_AUDIO_SYNC_BUTTON_GPIO;
-    gpio_config_t io = {
-        .pin_bit_mask = 1ULL << pin,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&io));
-
-    int prev = 1;
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-        int level = gpio_get_level(pin);
-        if (prev == 1 && level == 0) {
-            ESP_LOGI(TAG, "button: recording %d ms", CONFIG_AUDIO_SYNC_BUTTON_RECORD_MS);
-            /* Drop the old recording first so both never need PSRAM at once */
-            xSemaphoreTake(s_last_lock, portMAX_DELAY);
-            free(s_last_wav);
-            s_last_wav = NULL;
-            xSemaphoreGive(s_last_lock);
-
-            uint8_t *wav;
-            size_t len;
-            esp_err_t err = recorder_record_wav(CONFIG_AUDIO_SYNC_BUTTON_RECORD_MS, &wav, &len);
-            if (err == ESP_OK) {
-                xSemaphoreTake(s_last_lock, portMAX_DELAY);
-                s_last_wav = wav;
-                s_last_len = len;
-                xSemaphoreGive(s_last_lock);
-                ESP_LOGI(TAG, "button recording ready at /last.wav");
-            } else {
-                ESP_LOGW(TAG, "button recording failed: %s", esp_err_to_name(err));
-            }
-        }
-        prev = level;
     }
 }
 
@@ -208,9 +170,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    s_last_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(recorder_init());
     wifi_start();
     http_start();
-    xTaskCreate(button_task, "button", 4096, NULL, 5, NULL);
 }

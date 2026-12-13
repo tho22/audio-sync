@@ -3,7 +3,7 @@
 Measures the playback offset between Music Assistant players in a multiroom
 sync group, so each player's sync delay can be corrected.
 
-An ESP32-S3 with an INMP441 MEMS microphone records at the listening position.
+An ESP32 with an INMP441 MEMS microphone records at the listening position.
 A host tool plays a chirp train via Home Assistant on a reference and a target
 player and computes the target's offset from the recording.
 
@@ -27,39 +27,41 @@ is intended: measure at the listening position.
 
 ## Hardware
 
-Parts (partsbin project "Audio-Sync-Einmessung"): ESP32-S3-DevKitC-1 N16R8,
-INMP441 module, tactile button; optional LiPo + TP4056 charger.
+Parts (partsbin project "Audio-Sync-Einmessung"): ESP32-DevKit, 38 pins
+(ESP32-W module, USB-C; ESP32-DevKitC V4 layout), INMP441 module; optional
+LiPo + TP4056 charger.
 
-| INMP441 | ESP32-S3 |
-|---------|----------|
-| VDD     | 3V3      |
-| GND     | GND      |
-| L/R     | GND (left slot) |
-| SCK     | GPIO4    |
-| WS      | GPIO5    |
-| SD      | GPIO6    |
+| INMP441 | ESP32-DevKit        |
+|---------|---------------------|
+| VDD     | 3V3 (J2-1)          |
+| GND     | GND (J2-14)         |
+| L/R     | GND (left slot)     |
+| SD      | GPIO33 (J2-8)       |
+| WS      | GPIO25 (J2-9)       |
+| SCK     | GPIO26 (J2-10)      |
 
-Schematic: `hardware/audio-sync.kicad_sch` (KiCad 7 format, opens in 7, 8 and 9; project symbols in
-`hardware/audio-sync.kicad_sym`), PDF export in `hardware/audio-sync.pdf`.
-Breadboard layout: `hardware/breadboard.svg` (open in a browser). The SKQG button
-from the parts bin is SMD; on a breadboard use a 6x6 mm THT tactile switch.
+The three signal pins sit next to each other on J2 and are no strapping pins.
+Pins and slot are configurable in `idf.py menuconfig` → *Audio Sync Recorder*.
 
-Button: GPIO7 to GND (internal pull-up). Pins are configurable in
-`idf.py menuconfig` → *Audio Sync Recorder*.
+Schematic: `hardware/audio-sync.kicad_sch` (KiCad 7 format, opens in 7, 8 and 9;
+project symbols in `hardware/audio-sync.kicad_sym`), PDF export in
+`hardware/audio-sync.pdf`. Breadboard layout: `hardware/breadboard.svg` (open
+in a browser).
 
 Power: USB-C (e.g. a power bank). A LiPo through the TP4056 into the board's
 5V pin works only while the cell is above ~3.6 V because of the board's LDO.
 
 ## Firmware
 
-ESP-IDF v5.4.
+ESP-IDF v5.4. Default target is the classic ESP32; it needs no PSRAM, so other
+chips work too (`idf.py set-target esp32s3`, then adjust the pins).
 
 ```sh
 cd firmware
 cp sdkconfig.local.example sdkconfig.local   # WiFi credentials, git-ignored
 . ~/esp/esp-idf/export.sh
-idf.py set-target esp32s3
-idf.py build flash monitor                    # use the UART (CH343) port
+idf.py set-target esp32
+idf.py build flash monitor
 ```
 
 The serial log prints the IP. DHCP hostname: `audio-sync`.
@@ -68,13 +70,20 @@ HTTP API:
 
 | Endpoint | |
 |----------|---|
-| `GET /status` | JSON: hostname, sample rate, limits |
-| `GET /record?ms=N` | records N ms (≤ 20000), returns WAV, 48 kHz, 32 bit, mono |
-| `GET /last.wav` | last button-triggered recording (15 s) |
+| `GET /status` | JSON: hostname, sample rate, limits, free heap |
+| `GET /record?ms=N` | records N ms (≤ 60000), streams a WAV: 48 kHz, 16 bit, mono |
+| `GET /level?ms=N` | JSON: mic peak / RMS in dBFS and the stream's clip level |
 
-The button is for manual runs: press it, start playback yourself (e.g. in the
-MA app), fetch `/last.wav` and run `audio-sync analyze` on it. The analysis
-expects the target-only part first.
+`/record` streams while it records (chunked transfer, ~96 KB/s), with a 64 KB
+ring buffer plus ~170 ms of I2S DMA buffers to absorb WiFi stalls. If a sample
+is lost anyway, the stream is cut off without its final chunk: the client gets
+an incomplete response instead of a WAV with a timing gap.
+
+The 32-bit I2S frames are shifted right by 14 bits (+12 dB over the top 16
+bits): the stream clips at −12 dBFS of the microphone, about 108 dB SPL.
+
+First check after wiring: `audio-sync level --device http://<ip>`. About
+−150 dBFS means no data: check SD and the L/R slot setting.
 
 ## Host tool
 
@@ -101,7 +110,8 @@ Music Assistant fetches the test signal from a small HTTP server of the tool
 `--serve-host` if MA cannot reach it there. Players that cannot mute are
 silenced via `volume_set 0`.
 
-Other commands: `audio-sync analyze run.wav`, `audio-sync chirp test.wav`.
+Other commands: `audio-sync level --device ...`, `audio-sync analyze run.wav`,
+`audio-sync chirp test.wav`.
 
 Apply the result as the target's sync delay correction in the Music Assistant
 player settings, then measure again to confirm.
@@ -109,5 +119,5 @@ player settings, then measure again to confirm.
 ## Status
 
 Analysis is tested against synthetic recordings (offsets −120…+410 ms, echoes,
-noise). Firmware builds; not yet tested on hardware. The Home Assistant / Music
+noise). Firmware builds for esp32 and esp32s3; not yet tested on hardware. The Home Assistant / Music
 Assistant flow is not yet tested against real players.

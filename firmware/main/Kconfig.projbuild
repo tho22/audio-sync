@@ -16,30 +16,44 @@ menu "Audio Sync Recorder"
 
     config AUDIO_SYNC_I2S_SCK_GPIO
         int "INMP441 SCK (bit clock) GPIO"
-        default 4
+        default 26
 
     config AUDIO_SYNC_I2S_WS_GPIO
         int "INMP441 WS (word select) GPIO"
-        default 5
+        default 25
 
     config AUDIO_SYNC_I2S_SD_GPIO
         int "INMP441 SD (data) GPIO"
-        default 6
+        default 33
 
-    config AUDIO_SYNC_BUTTON_GPIO
-        int "Record button GPIO (active low, internal pull-up)"
-        default 7
+    config AUDIO_SYNC_I2S_SLOT_RIGHT
+        bool "INMP441 L/R is tied to VDD (right slot)"
+        default n
+        help
+            Leave off when L/R is tied to GND (left slot). If /level reports
+            silence (around -150 dBFS), try the other slot.
+
+    config AUDIO_SYNC_PCM_SHIFT
+        int "Right shift from the 32-bit I2S frame to 16-bit PCM"
+        default 14
+        range 8 16
+        help
+            16 keeps the top 16 bits. 14 adds 12 dB of gain: the stream then
+            clips at -12 dBFS of the microphone (about 108 dB SPL), which is
+            plenty for a test signal at listening distance. /level reports the
+            clip level.
 
     config AUDIO_SYNC_MAX_RECORD_MS
         int "Maximum length of a /record request (ms)"
-        default 20000
-        range 100 30000
-        help
-            Each second needs 192 KB of PSRAM (48 kHz, 32 bit, mono).
+        default 60000
+        range 100 600000
 
-    config AUDIO_SYNC_BUTTON_RECORD_MS
-        int "Length of a button-triggered recording (ms)"
-        default 15000
-        range 100 30000
+    config AUDIO_SYNC_RING_KB
+        int "Ring buffer between microphone and network (KB)"
+        default 64
+        range 16 256
+        help
+            Absorbs WiFi stalls: 64 KB hold ~680 ms of 16-bit audio, on top
+            of ~170 ms of I2S DMA buffers.
 
 endmenu

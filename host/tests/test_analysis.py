@@ -32,16 +32,18 @@ def test_offset_is_recovered(offset_ms):
     assert res.target_count + res.reference_count == 14
 
 
-def test_offset_survives_int32_wav_roundtrip():
+@pytest.mark.parametrize("width", [2, 4])
+def test_offset_survives_wav_roundtrip(width):
     import io
     import wave
     x = synth_recording(55.0)
     buf = io.BytesIO()
+    dtype, scale = ("<i2", 2**15 - 1) if width == 2 else ("<i4", 2**31 - 1)
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
-        w.setsampwidth(4)
+        w.setsampwidth(width)
         w.setframerate(FS)
-        w.writeframes((np.clip(x, -1, 1) * (2**31 - 1)).astype("<i4").tobytes())
+        w.writeframes((np.clip(x, -1, 1) * scale).astype(dtype).tobytes())
     y, fs = analysis.read_wav(buf.getvalue())
     res = analysis.estimate_offset(analysis.detect_arrivals(y, fs, 1.0), 1.0)
     assert res.offset_ms == pytest.approx(55.0, abs=0.2)

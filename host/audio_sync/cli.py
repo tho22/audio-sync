@@ -2,6 +2,7 @@
 
 Subcommands:
   measure   full run: record on the ESP32, play the chirp train via HA, analyse
+  level     show the microphone level (wiring / slot check)
   analyze   analyse a saved recording
   chirp     write the test signal to a WAV file
 """
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import http.server
+import json
 import os
 import socket
 import sys
@@ -153,8 +155,25 @@ def cmd_measure(args) -> int:
             f.write(result["wav"])
         print(f"saved recording to {args.save}")
     x, fs = analysis.read_wav(result["wav"])
+    expected = int(fs * args.record_ms / 1000)
+    if len(x) != expected:
+        print(f"recording incomplete: {len(x)} of {expected} samples", file=sys.stderr)
+        return 1
     arrivals = analysis.detect_arrivals(x, fs, args.period)
     _print_result(analysis.estimate_offset(arrivals, args.period))
+    return 0
+
+
+def cmd_level(args) -> int:
+    url = f"{args.device.rstrip('/')}/level?ms={args.ms}"
+    with urllib.request.urlopen(url, timeout=args.ms / 1000 + 10) as resp:
+        lv = json.load(resp)
+    print(f"peak {lv['peak_dbfs']:.1f} dBFS, rms {lv['rms_dbfs']:.1f} dBFS "
+          f"(stream clips at {lv['clip_dbfs']:.1f} dBFS)")
+    if lv["peak_dbfs"] < -120:
+        print("WARNING: no signal: check SD wiring and the L/R slot setting", file=sys.stderr)
+    elif lv["peak_dbfs"] >= lv["clip_dbfs"]:
+        print("WARNING: the stream would clip: lower the volume", file=sys.stderr)
     return 0
 
 
@@ -178,6 +197,11 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--no-join", action="store_true", help="players are already grouped")
     m.add_argument("--save", help="also save the recording to this WAV file")
     m.set_defaults(func=cmd_measure)
+
+    lv = sub.add_parser("level", help="show the microphone level")
+    lv.add_argument("--device", required=True, help="recorder base URL")
+    lv.add_argument("--ms", type=int, default=1000)
+    lv.set_defaults(func=cmd_level)
 
     a = sub.add_parser("analyze", help="analyse a saved recording (target part first)")
     a.add_argument("recording")
