@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audio-sync"
+version = "0.1.0"
+description = "Measure the playback offset between Music Assistant players with an ESP32 recorder"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+audio-sync = "audio_sync.cli:main"
+
+[tool.setuptools]
+packages = ["audio_sync"]

@@ -1,0 +1,17 @@
+# ESP-IDF build output
+firmware/build/
+firmware/managed_components/
+firmware/dependencies.lock
+firmware/sdkconfig
+firmware/sdkconfig.old
+# Local overrides holding WiFi credentials
+firmware/sdkconfig.local
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+
+# Recordings
+*.wav

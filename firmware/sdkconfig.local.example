@@ -1,0 +1,3 @@
+# Copy to sdkconfig.local (git-ignored) and fill in
+CONFIG_AUDIO_SYNC_WIFI_SSID="my-ssid"
+CONFIG_AUDIO_SYNC_WIFI_PASSWORD="my-password"

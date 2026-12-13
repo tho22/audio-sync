@@ -1,0 +1,45 @@
+menu "Audio Sync Recorder"
+
+    config AUDIO_SYNC_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+
+    config AUDIO_SYNC_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+        help
+            WPA2/WPA3 passphrase. Leave empty for open networks.
+
+    config AUDIO_SYNC_HOSTNAME
+        string "DHCP hostname"
+        default "audio-sync"
+
+    config AUDIO_SYNC_I2S_SCK_GPIO
+        int "INMP441 SCK (bit clock) GPIO"
+        default 4
+
+    config AUDIO_SYNC_I2S_WS_GPIO
+        int "INMP441 WS (word select) GPIO"
+        default 5
+
+    config AUDIO_SYNC_I2S_SD_GPIO
+        int "INMP441 SD (data) GPIO"
+        default 6
+
+    config AUDIO_SYNC_BUTTON_GPIO
+        int "Record button GPIO (active low, internal pull-up)"
+        default 7
+
+    config AUDIO_SYNC_MAX_RECORD_MS
+        int "Maximum length of a /record request (ms)"
+        default 20000
+        range 100 30000
+        help
+            Each second needs 192 KB of PSRAM (48 kHz, 32 bit, mono).
+
+    config AUDIO_SYNC_BUTTON_RECORD_MS
+        int "Length of a button-triggered recording (ms)"
+        default 15000
+        range 100 30000
+
+endmenu
